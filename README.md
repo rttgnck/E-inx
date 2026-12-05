@@ -10,6 +10,15 @@ E-inx is a community firmware for Xteink e-paper readers, forked from [Inx](http
 
 ![](./docs/images/cover.jpg)
 
+## What's New in E-inx 1.20.9-6
+
+- **New books get clean covers.** The JPEG decoder can only work on one image at a time, but nothing enforced
+  it: when a library refresh made a new book's thumbnail while Home or the Library was drawing another cover,
+  the two decodes wrecked each other and the garbled result was saved. Every JPEG decode now waits its turn.
+- **Every cover made by the old firmware is made again, once.** The next library refresh after this update
+  remakes all thumbnails (open the Library; it shows "Refreshing library"), and the sleep screen and cover page
+  redraw their covers the first time they're shown. No need to regenerate books one by one.
+
 ## What's New in E-inx 1.20.9-5
 
 - **Striped covers on the sleep screen and pictures inside books are redrawn.** The reader keeps finished

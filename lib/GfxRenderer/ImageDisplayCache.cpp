@@ -19,7 +19,9 @@ namespace {
 constexpr uint32_t kMagic = 0x43445249;  // IRDC, little-endian on disk
 // 47: drawings made before 1.20.9-2 decoded H1V2 (8x16 MCU) JPEGs with every other 8-row strip from stale
 // data. The source files are unchanged, so only a new version keeps those striped drawings from being replayed.
-constexpr uint16_t kVersion = 47;
+// 48: before 1.20.9-6 two tasks could decode JPEGs at once and garble each other's image (see PicoJpegSession.h);
+// a garbled drawing of an unchanged cover.jpg would otherwise be replayed for good.
+constexpr uint16_t kVersion = 48;
 constexpr const char* kCacheDir = "/.system/cache";
 constexpr size_t kIoBufferSize = 2048;
 

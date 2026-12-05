@@ -27,6 +27,9 @@ class LibraryIndexer {
   // Present when books were added, removed or renamed since the last index (web uploads, deletes, renames,
   // Bluetooth transfers). The library pages rebuild on open while it exists.
   static constexpr const char* kStalePath = "/.metadata/library/library.stale";
+  // Present when every book's thumbnail and decoded cover must be made again, not just the missing ones (after a
+  // decoder fix, so images saved by the old decoder don't stay wrong). The next complete rebuild removes it.
+  static constexpr const char* kCoverRebuildPath = "/.metadata/library/covers.rebuild";
   // Stack for any task that calls indexAll(): it opens each new EPUB and decodes and re-encodes its cover
   // (generateMissingThumbnail), the same work ThumbnailGeneratorActivity gives 12 KB. 4 KB overflowed.
   static constexpr uint32_t kTaskStackBytes = 12288;
@@ -46,6 +49,22 @@ class LibraryIndexer {
     SdMan.mkdir("/.metadata/library");
     FsFile marker = SdMan.open(kStalePath, O_WRITE | O_CREAT | O_TRUNC);
     if (marker) marker.close();
+  }
+
+  static bool coverRebuildPending() {
+    SdIoMutex::Lock lock;
+    return SdMan.exists(kCoverRebuildPath);
+  }
+
+  /** Makes the next library rebuild remake every book's thumbnail and decoded cover images. */
+  static void requestCoverRebuild() {
+    {
+      SdIoMutex::Lock lock;
+      SdMan.mkdir("/.metadata/library");
+      FsFile marker = SdMan.open(kCoverRebuildPath, O_WRITE | O_CREAT | O_TRUNC);
+      if (marker) marker.close();
+    }
+    markStale();
   }
 
   static bool isBookName(const char* name) {
@@ -107,6 +126,7 @@ class LibraryIndexer {
       // Cleared before scanning: a book added while this runs marks the index stale again.
       SdMan.remove(kStalePath);
     }
+    const bool rebuildCovers = coverRebuildPending();
 
     vTaskDelay(10 / portTICK_PERIOD_MS);
 
@@ -143,7 +163,7 @@ class LibraryIndexer {
     bool written = static_cast<bool>(root);
     if (root) {
       int currentBook = 0;
-      indexDirectory(root, idxFile, currentBook, totalBooks, progressCallback, std::string("/"), 0);
+      indexDirectory(root, idxFile, currentBook, totalBooks, progressCallback, std::string("/"), 0, rebuildCovers);
     }
 
     {
@@ -159,6 +179,8 @@ class LibraryIndexer {
       if (!written) {
         SdMan.remove(kTempIndexPath);
         markStale();  // try again the next time a library opens
+      } else if (rebuildCovers) {
+        SdMan.remove(kCoverRebuildPath);
       }
     }
 
@@ -201,7 +223,7 @@ class LibraryIndexer {
   // callback, so a web request can run between books.
   static void indexDirectory(FsFile& dir, FsFile& idxFile, int& currentBook, int totalBooks,
                              const std::function<void(int, int, const char*)>& progressCallback,
-                             const std::string& currentPath, int depth) {
+                             const std::string& currentPath, int depth, bool rebuildCovers) {
     if (depth > 32) return;
 
     char name[256];
@@ -267,12 +289,13 @@ class LibraryIndexer {
       }
 
       if (isDir) {
-        indexDirectory(file, idxFile, currentBook, totalBooks, progressCallback, thisItemPath, depth + 1);
+        indexDirectory(file, idxFile, currentBook, totalBooks, progressCallback, thisItemPath, depth + 1,
+                       rebuildCovers);
         entryCount++;
       } else if (isBook) {
         currentBook++;
         entryCount++;
-        generateMissingThumbnail(thisItemPath);
+        generateMissingThumbnail(thisItemPath, rebuildCovers);
         if (progressCallback) progressCallback(currentBook, totalBooks, thisItemPath.c_str());
       }
       releaseEntry(file);
@@ -311,7 +334,9 @@ class LibraryIndexer {
     return result;
   }
 
-  static void generateMissingThumbnail(const std::string& path) {
+  // With rebuild, first drops the EPUB's thumbnails and the covers decoded to BMP (the sleep screen and cover
+  // page make those again when needed). cover.jpg is a byte copy of the book's own cover, so it stays.
+  static void generateMissingThumbnail(const std::string& path, const bool rebuild) {
     SdIoMutex::Lock lock;
     const char* ext = strrchr(path.c_str(), '.');
     if (!ext) {
@@ -321,6 +346,12 @@ class LibraryIndexer {
       Epub epub(path, "/.metadata/epub");
       const std::string thumbJpegPath = epub.getThumbJpegPath();
       const std::string thumbBmpPath = epub.getThumbBmpPath();
+      if (rebuild) {
+        for (const std::string& generated : {thumbJpegPath, thumbBmpPath, epub.getSmallThumbBmpPath(),
+                                             epub.getCoverBmpPath(false), epub.getCoverBmpPath(true)}) {
+          if (SdMan.exists(generated.c_str())) SdMan.remove(generated.c_str());
+        }
+      }
       if (SdMan.exists(thumbJpegPath.c_str()) || SdMan.exists(thumbBmpPath.c_str())) {
         return;
       }
