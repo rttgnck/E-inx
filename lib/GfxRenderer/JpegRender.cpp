@@ -8,6 +8,7 @@
 #include <EInkDisplay.h>
 #include <SDCardManager.h>
 #include <picojpeg.h>
+#include <PicoJpegSession.h>
 #include <picojpeg_mcu.h>
 
 #include <algorithm>
@@ -38,10 +39,6 @@ struct JpegReadContext {
   size_t bufferSize;
   size_t bufferPos;
   size_t bufferFilled;
-};
-
-struct PicoJpegDecodeGuard {
-  ~PicoJpegDecodeGuard() { pjpeg_decode_deinit(); }
 };
 
 unsigned char jpegReadCallback(unsigned char* pBuf, unsigned char bufSize, unsigned char* pBytesActRead,
@@ -361,7 +358,8 @@ bool JpegRender::render(FsFile& jpegFile, int x, int y, int targetWidth, int tar
   }
   JpegReadContext context = {jpegFile, readBuffer.get(), kJpegDecodeBufferSize, 0, 0};
   pjpeg_image_info_t imageInfo;
-  PicoJpegDecodeGuard picoJpegGuard;
+  PicoJpegSession picoJpeg;
+  if (!picoJpeg.ok()) return false;
   if (pjpeg_decode_init(&imageInfo, jpegReadCallback, &context, 0) != 0) {
     return false;
   }
@@ -741,7 +739,11 @@ bool JpegRender::getDimensions(FsFile& jpegFile, int* outW, int* outH) {
   uint8_t headerBuf[512];
   JpegReadContext context = {jpegFile, headerBuf, sizeof(headerBuf), 0, 0};
   pjpeg_image_info_t imageInfo;
-  PicoJpegDecodeGuard picoJpegGuard;
+  PicoJpegSession picoJpeg;
+  if (!picoJpeg.ok()) {
+    jpegFile.seek(pos);
+    return false;
+  }
   const bool ok = pjpeg_decode_init(&imageInfo, jpegReadCallback, &context, 0) == 0;
   if (ok) {
     *outW = imageInfo.m_width;

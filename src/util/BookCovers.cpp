@@ -20,6 +20,12 @@
 
 namespace {
 
+// Bump when a decoder fix changes what generated thumbnails and covers should look like.
+//   2: 1.20.9-6. JPEG decodes on two tasks at once (a library rebuild making a new book's thumbnail while
+//      Home or the Library drew another cover) freed each other's decoder state and saved garbled images.
+constexpr uint8_t kImagesVersion = 2;
+constexpr const char* kImagesVersionPath = "/.metadata/covers.version";
+
 bool isEpub(const std::string& path) { return StringUtils::checkFileExtension(path, ".epub"); }
 
 bool isXtc(const std::string& path) {
@@ -103,6 +109,30 @@ bool regenerate(const std::string& bookPath, GfxRenderer& renderer) {
   Serial.printf("[%lu] [COVERS] %s thumbnail for %s\n", millis(), job.ok ? "Regenerated" : "Could not regenerate",
                 bookPath.c_str());
   return job.ok;
+}
+
+void rebuildAllIfMadeByOlderDecoder() {
+  uint8_t stored = 0;
+  {
+    SdIoMutex::Lock lock;
+    FsFile file = SdMan.open(kImagesVersionPath, O_RDONLY);
+    if (file) {
+      if (file.read(&stored, 1) != 1) stored = 0;
+      file.close();
+    }
+  }
+  if (stored == kImagesVersion) return;
+
+  SdIoMutex::Lock lock;
+  SdMan.mkdir("/.metadata");
+  LibraryIndexer::requestCoverRebuild();
+  FsFile file = SdMan.open(kImagesVersionPath, O_WRITE | O_CREAT | O_TRUNC);
+  if (file) {
+    file.write(&kImagesVersion, 1);
+    file.close();
+  }
+  Serial.printf("[%lu] [COVERS] Images from decoder version %u: the next library refresh remakes them\n", millis(),
+                static_cast<unsigned>(stored));
 }
 
 }  // namespace BookCovers

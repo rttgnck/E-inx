@@ -65,6 +65,7 @@
 #include "system/Fonts.h"
 #include "system/MappedInputManager.h"
 #include "system/SleepWakeTraceStore.h"
+#include "util/BookCovers.h"
 #include "util/StringUtils.h"
 
 #ifdef SIMULATOR
@@ -1035,6 +1036,7 @@ void setup() {
   // reader_settings.bin, which READER_SETTINGS then reads.
   SETTINGS.loadFromFile();
   READER_SETTINGS.loadFromFile();
+  BookCovers::rebuildAllIfMadeByOlderDecoder();
   FontManager::applyUiFont(render, SETTINGS.newUi != 0);
   Serial.printf("[%lu] [BOOT] Settings OK, darkMode=%u, heap=%lu\n", millis(), SETTINGS.darkMode,
                 (unsigned long)esp_get_free_heap_size());

@@ -23,4 +23,11 @@ bool supports(const std::string& bookPath);
  */
 bool regenerate(const std::string& bookPath, GfxRenderer& renderer);
 
+/**
+ * Once per decoder fix (kImagesVersion in BookCovers.cpp): asks the next library rebuild to remake every book's
+ * thumbnail and decoded cover, so images saved by an older, broken decoder are replaced without touching each
+ * book. Two small file operations at boot; the work itself runs with the library rebuild's progress screen.
+ */
+void rebuildAllIfMadeByOlderDecoder();
+
 }  // namespace BookCovers
