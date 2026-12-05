@@ -23,7 +23,9 @@ namespace {
 // Bump when a decoder fix changes what generated thumbnails and covers should look like.
 //   2: 1.20.9-6. JPEG decodes on two tasks at once (a library rebuild making a new book's thumbnail while
 //      Home or the Library drew another cover) freed each other's decoder state and saved garbled images.
-constexpr uint8_t kImagesVersion = 2;
+//   3: 1.20.9-7. Thumbnails and decoded covers kept one source pixel per step instead of averaging all of them,
+//      so thin letters and lines (the "I" in a title) went missing.
+constexpr uint8_t kImagesVersion = 3;
 constexpr const char* kImagesVersionPath = "/.metadata/covers.version";
 
 bool isEpub(const std::string& path) { return StringUtils::checkFileExtension(path, ".epub"); }

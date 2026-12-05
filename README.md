@@ -10,6 +10,13 @@ E-inx is a community firmware for Xteink e-paper readers, forked from [Inx](http
 
 ![](./docs/images/cover.jpg)
 
+## What's New in E-inx 1.20.9-7
+
+- **Thumbnails keep thin letters and lines.** Shrinking a cover to a thumbnail kept one pixel out of every eight
+  or more and skipped the rest, so thin strokes could vanish: Artemis showed as "ARTEM S" and lost its small
+  print. Every thumbnail and shrunken cover pixel is now the average of all the cover pixels it stands for.
+- Thumbnails are made again once more: open the Library after updating and let "Refreshing library" finish.
+
 ## What's New in E-inx 1.20.9-6
 
 - **New books get clean covers.** The JPEG decoder can only work on one image at a time, but nothing enforced

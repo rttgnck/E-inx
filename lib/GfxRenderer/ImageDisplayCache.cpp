@@ -21,7 +21,9 @@ constexpr uint32_t kMagic = 0x43445249;  // IRDC, little-endian on disk
 // data. The source files are unchanged, so only a new version keeps those striped drawings from being replayed.
 // 48: before 1.20.9-6 two tasks could decode JPEGs at once and garble each other's image (see PicoJpegSession.h);
 // a garbled drawing of an unchanged cover.jpg would otherwise be replayed for good.
-constexpr uint16_t kVersion = 48;
+// 49: 1.20.9-7 remakes cover BMPs with every source pixel averaged; a remade BMP has the same size as the old one,
+// so its old drawing (missing thin lines) would still match.
+constexpr uint16_t kVersion = 49;
 constexpr const char* kCacheDir = "/.system/cache";
 constexpr size_t kIoBufferSize = 2048;
 
