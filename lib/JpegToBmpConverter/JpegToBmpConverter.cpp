@@ -35,6 +35,20 @@ constexpr int TARGET_MAX_HEIGHT = 800;
 
 static Print* gJpegThumbnailOut = nullptr;
 
+// Adds every source pixel that output column ox covers to its running sum, not just the first one: sampling one
+// pixel per step drops any line thinner than the step (a cover's thin title letters, a fine rule) altogether.
+// [srcBegin, srcEnd) is the usable source range; when enlarging, a column takes the one pixel under it.
+static inline void addSourceSpan(const uint8_t* srcRow, const int ox, const uint32_t scaleX_fp, const int srcBegin,
+                                 const int srcEnd, uint32_t& sum, uint16_t& count) {
+  int start = srcBegin + static_cast<int>((static_cast<uint64_t>(ox) * scaleX_fp) >> 16);
+  int end = srcBegin + static_cast<int>((static_cast<uint64_t>(ox + 1) * scaleX_fp) >> 16);
+  if (start >= srcEnd) start = srcEnd - 1;
+  if (start < srcBegin) return;
+  end = std::max(start + 1, std::min(end, srcEnd));
+  for (int sx = start; sx < end; sx++) sum += srcRow[sx];
+  count = static_cast<uint16_t>(count + (end - start));
+}
+
 static inline uint8_t darkenOneBitJpegGray(const uint8_t gray) {
   return gray > 22 ? static_cast<uint8_t>(gray - 22) : 0;
 }
@@ -519,13 +533,8 @@ bool JpegToBmpConverter::jpegFileToBmpStreamInternalCentered(FsFile& jpegFile, P
       uint8_t* srcRow = mcuRowBuffer + y * imageInfo.m_width;
 
       for (int ox = 0; ox < outWidth; ox++) {
-        int sx = srcOffsetX + ((ox * scaleX_fp) >> 16);
-        int sxEnd = srcOffsetX + cropSrcWidth;
-
-        if (sx < imageInfo.m_width && sx >= srcOffsetX && sx < sxEnd) {
-          rowAccum[ox] += srcRow[sx];
-          rowCount[ox]++;
-        }
+        addSourceSpan(srcRow, ox, scaleX_fp, srcOffsetX, std::min(srcOffsetX + cropSrcWidth, imageInfo.m_width),
+                      rowAccum[ox], rowCount[ox]);
       }
 
       if (((uint32_t)((mcuY * imageInfo.m_MCUHeight + y) + 1) << 16) >= nextOutY_srcStart && currentOutY < outHeight) {
@@ -708,12 +717,8 @@ bool JpegToBmpConverter::jpegFileToThumbnailBmp(FsFile& jpegFile, Print& bmpOut,
       uint8_t* srcRow = mcuRowBuffer + y * imageInfo.m_width;
 
       for (int ox = 0; ox < outWidth; ox++) {
-        int sx = srcOffsetX + ((ox * scaleX_fp) >> 16);
-
-        if (sx >= srcOffsetX && sx < srcOffsetX + cropSrcWidth && sx < imageInfo.m_width) {
-          rowAccum[ox] += srcRow[sx];
-          rowCount[ox]++;
-        }
+        addSourceSpan(srcRow, ox, scaleX_fp, srcOffsetX, std::min(srcOffsetX + cropSrcWidth, imageInfo.m_width),
+                      rowAccum[ox], rowCount[ox]);
       }
 
       if (((uint32_t)((mcuY * imageInfo.m_MCUHeight + y) + 1) << 16) >= nextOutY_srcStart && currentOutY < outHeight) {
@@ -830,99 +835,123 @@ bool JpegToBmpConverter::jpegFileToThumbnailJpegPass(FsFile& jpegFile, Print& jp
   const uint32_t scaleX_fp = (static_cast<uint32_t>(imageInfo.m_width) << 16) / static_cast<uint32_t>(outWidth);
   const uint32_t scaleY_fp = (static_cast<uint32_t>(imageInfo.m_height) << 16) / static_cast<uint32_t>(outHeight);
 
-  // Precompute the source column sampled by each output column. This lets the per-MCU-row decode
-  // buffer hold only `outWidth` columns instead of the full source width, so its size scales with
-  // the (small) thumbnail rather than the (large) cover -> no ~76 KB allocation tied to source width.
-  uint8_t* thumbnail =
-      static_cast<uint8_t*>(malloc(static_cast<size_t>(outWidth) * static_cast<size_t>(outHeight) * 3u));
-  uint16_t* srcColForOut = static_cast<uint16_t*>(malloc(static_cast<size_t>(outWidth) * sizeof(uint16_t)));
-  uint8_t* bandBuffer =
-      static_cast<uint8_t*>(malloc(static_cast<size_t>(outWidth) * static_cast<size_t>(imageInfo.m_MCUHeight) * 3u));
-  if (!thumbnail || !srcColForOut || !bandBuffer) {
+  // Each thumbnail pixel is the average of every cover pixel it covers, in both directions. Sampling one source
+  // pixel per step (as this did before 1.20.9-7) skipped whole rows and columns, so thin title letters and fine
+  // lines vanished. Memory stays tied to the thumbnail's width, not the cover's: bandSums holds one MCU row of
+  // horizontal sums at thumbnail width, rowSums one thumbnail row of vertical sums.
+  const int srcW = imageInfo.m_width;
+  const int srcH = imageInfo.m_height;
+  const int bandRows = imageInfo.m_MCUHeight;
+  const size_t thumbBytes = static_cast<size_t>(outWidth) * static_cast<size_t>(outHeight) * 3u;
+  uint8_t* thumbnail = static_cast<uint8_t*>(malloc(thumbBytes));
+  uint16_t* colEnd = static_cast<uint16_t*>(malloc(static_cast<size_t>(outWidth) * sizeof(uint16_t)));
+  uint16_t* bandSums =
+      static_cast<uint16_t*>(malloc(static_cast<size_t>(outWidth) * static_cast<size_t>(bandRows) * 3u * 2u));
+  uint32_t* rowSums = static_cast<uint32_t*>(malloc(static_cast<size_t>(outWidth) * 3u * sizeof(uint32_t)));
+  if (!thumbnail || !colEnd || !bandSums || !rowSums) {
     free(thumbnail);
-    free(srcColForOut);
-    free(bandBuffer);
+    free(colEnd);
+    free(bandSums);
+    free(rowSums);
+    return false;
+  }
+  // Output column x covers source columns [colEnd[x - 1], colEnd[x]). outWidth <= srcW, so no span is empty. A
+  // band sum is 16-bit, which holds spans up to 257 pixels; anything wider (a cover over 30,000 px across) falls
+  // back to the BMP thumbnail.
+  if ((scaleX_fp >> 16) + 1 > 257) {
+    free(thumbnail);
+    free(colEnd);
+    free(bandSums);
+    free(rowSums);
     return false;
   }
   for (int x = 0; x < outWidth; x++) {
-    int sx = (x * scaleX_fp) >> 16;
-    if (sx < 0) sx = 0;
-    if (sx >= imageInfo.m_width) sx = imageInfo.m_width - 1;
-    srcColForOut[x] = static_cast<uint16_t>(sx);
+    const int end = x + 1 == outWidth ? srcW : static_cast<int>((static_cast<uint64_t>(x + 1) * scaleX_fp) >> 16);
+    colEnd[x] = static_cast<uint16_t>(std::max(1, std::min(srcW, end)));
   }
-  memset(thumbnail, 255, static_cast<size_t>(outWidth) * static_cast<size_t>(outHeight) * 3u);
+  auto rowEnd = [&](const int y) {
+    return y + 1 == outHeight ? srcH : static_cast<int>((static_cast<uint64_t>(y + 1) * scaleY_fp) >> 16);
+  };
+  memset(rowSums, 0, static_cast<size_t>(outWidth) * 3u * sizeof(uint32_t));
 
   int currentOutY = 0;
+  int rowsInSum = 0;
+  int currentRowEnd = rowEnd(0);
   bool decodeFailed = false;
 
-  for (int mcuY = 0; mcuY < imageInfo.m_MCUSPerCol && !decodeFailed; mcuY++) {
-    memset(bandBuffer, 255, static_cast<size_t>(outWidth) * static_cast<size_t>(imageInfo.m_MCUHeight) * 3u);
+  auto emitRow = [&]() {
+    uint8_t* outRow = thumbnail + static_cast<size_t>(currentOutY) * static_cast<size_t>(outWidth) * 3u;
+    int colStart = 0;
+    for (int x = 0; x < outWidth; x++) {
+      const uint32_t pixels = static_cast<uint32_t>(std::max(1, rowsInSum)) *
+                              static_cast<uint32_t>(std::max(1, static_cast<int>(colEnd[x]) - colStart));
+      for (int c = 0; c < 3; c++) {
+        outRow[x * 3 + c] = static_cast<uint8_t>((rowSums[x * 3 + c] + pixels / 2) / pixels);
+      }
+      colStart = colEnd[x];
+    }
+    memset(rowSums, 0, static_cast<size_t>(outWidth) * 3u * sizeof(uint32_t));
+    rowsInSum = 0;
+    currentOutY++;
+    if (currentOutY < outHeight) currentRowEnd = rowEnd(currentOutY);
+  };
 
-    int outX = 0;  // monotonic cursor over sampled output columns
+  for (int mcuY = 0; mcuY < imageInfo.m_MCUSPerCol && !decodeFailed; mcuY++) {
+    memset(bandSums, 0, static_cast<size_t>(outWidth) * static_cast<size_t>(bandRows) * 3u * 2u);
+
+    int outX = 0;  // output column of the current source column; source columns arrive left to right
     for (int mcuX = 0; mcuX < imageInfo.m_MCUSPerRow; mcuX++) {
       if (pjpeg_decode_mcu() != 0) {
         decodeFailed = true;
         break;
       }
-
       const int mcuColStart = mcuX * imageInfo.m_MCUWidth;
-      const int mcuColEnd = mcuColStart + imageInfo.m_MCUWidth;
-      while (outX < outWidth && srcColForOut[outX] < mcuColEnd) {
-        const int bX = srcColForOut[outX] - mcuColStart;  // local column within this MCU, in [0, MCUWidth)
-        for (int bY = 0; bY < imageInfo.m_MCUHeight; bY++) {
+      for (int bX = 0; bX < imageInfo.m_MCUWidth; bX++) {
+        const int srcX = mcuColStart + bX;
+        if (srcX >= srcW) break;
+        while (outX + 1 < outWidth && srcX >= colEnd[outX]) outX++;
+        for (int bY = 0; bY < bandRows; bY++) {
           const int off = pjpegMcuOffset(bX, bY);
-          uint8_t r = imageInfo.m_pMCUBufR[off];
-          uint8_t g = r;
-          uint8_t b = r;
-          if (imageInfo.m_comps != 1) {
-            g = imageInfo.m_pMCUBufG[off];
-            b = imageInfo.m_pMCUBufB[off];
-          }
-          uint8_t* dst =
-              bandBuffer + (static_cast<size_t>(bY) * static_cast<size_t>(outWidth) + static_cast<size_t>(outX)) * 3u;
-          dst[0] = r;
-          dst[1] = g;
-          dst[2] = b;
+          const uint8_t r = imageInfo.m_pMCUBufR[off];
+          const uint8_t g = imageInfo.m_comps != 1 ? imageInfo.m_pMCUBufG[off] : r;
+          const uint8_t b = imageInfo.m_comps != 1 ? imageInfo.m_pMCUBufB[off] : r;
+          uint16_t* dst = bandSums + (static_cast<size_t>(bY) * static_cast<size_t>(outWidth) + outX) * 3u;
+          dst[0] = static_cast<uint16_t>(dst[0] + r);
+          dst[1] = static_cast<uint16_t>(dst[1] + g);
+          dst[2] = static_cast<uint16_t>(dst[2] + b);
         }
-        outX++;
       }
     }
+    if (decodeFailed) break;
 
-    for (int y = 0; y < imageInfo.m_MCUHeight && (mcuY * imageInfo.m_MCUHeight + y) < imageInfo.m_height; y++) {
-      const int currentSrcY = mcuY * imageInfo.m_MCUHeight + y;
-      const uint8_t* srcRow = bandBuffer + static_cast<size_t>(y) * static_cast<size_t>(outWidth) * 3u;
-
-      while (currentOutY < outHeight) {
-        const int sampleSrcY = (currentOutY * scaleY_fp) >> 16;
-        if (sampleSrcY < currentSrcY) {
-          currentOutY++;
-          continue;
-        }
-        if (sampleSrcY > currentSrcY) {
-          break;
-        }
-        uint8_t* outRow = thumbnail + static_cast<size_t>(currentOutY) * static_cast<size_t>(outWidth) * 3u;
-        memcpy(outRow, srcRow, static_cast<size_t>(outWidth) * 3u);
-        currentOutY++;
-      }
+    for (int bY = 0; bY < bandRows && currentOutY < outHeight; bY++) {
+      const int srcY = mcuY * bandRows + bY;
+      if (srcY >= srcH) break;
+      const uint16_t* band = bandSums + static_cast<size_t>(bY) * static_cast<size_t>(outWidth) * 3u;
+      for (int i = 0; i < outWidth * 3; i++) rowSums[i] += band[i];
+      rowsInSum++;
+      if (srcY + 1 >= currentRowEnd) emitRow();
     }
   }
 
-  free(srcColForOut);
-  srcColForOut = nullptr;
-
+  // Defensive: every row is emitted at its last source row above, but never encode uninitialised rows.
   while (!decodeFailed && currentOutY < outHeight) {
+    if (rowsInSum > 0) {
+      emitRow();
+      continue;
+    }
     uint8_t* outRow = thumbnail + static_cast<size_t>(currentOutY) * static_cast<size_t>(outWidth) * 3u;
-    const uint8_t* prevRow = currentOutY > 0
-                                 ? thumbnail + static_cast<size_t>(currentOutY - 1) * static_cast<size_t>(outWidth) * 3u
-                                 : nullptr;
-    if (prevRow) {
-      memcpy(outRow, prevRow, static_cast<size_t>(outWidth) * 3u);
+    if (currentOutY > 0) {
+      memcpy(outRow, outRow - static_cast<size_t>(outWidth) * 3u, static_cast<size_t>(outWidth) * 3u);
     } else {
       memset(outRow, 255, static_cast<size_t>(outWidth) * 3u);
     }
     currentOutY++;
   }
+
+  free(colEnd);
+  free(bandSums);
+  free(rowSums);
 
   bool encoded = false;
   if (!decodeFailed) {
@@ -935,7 +964,6 @@ bool JpegToBmpConverter::jpegFileToThumbnailJpegPass(FsFile& jpegFile, Print& jp
   }
 
   free(thumbnail);
-  free(bandBuffer);
   return encoded;
 }
 
